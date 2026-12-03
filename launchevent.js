@@ -110,5 +110,8 @@ async function onMessageSendHandler(originalEvent) {
   }
 }
 
+// Tell Office.js the add-in has loaded (required on Mac, web and new Outlook)
+Office.onReady(function () {});
+
 // Register the handler with Outlook (name must match the manifest)
 Office.actions.associate("onMessageSendHandler", onMessageSendHandler);
