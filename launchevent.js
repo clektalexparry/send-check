@@ -1,44 +1,13 @@
 /*
  * Send Check – runs every time you press Send.
- * Shows the recipients and attachment names; you choose
- * "Send Anyway" or "Don't Send". Nothing leaves your computer:
- * no server, no AI, no data sent anywhere.
+ * The email is blocked until you've ticked every recipient and
+ * attachment in the Send Check panel and clicked Approve.
+ * Nothing leaves your computer: no server, no AI.
+ * Settings are in shared.js.
  */
 
-// ---- Settings -------------------------------------------------
-// true  = only show the review when an email goes outside your domain
-// false = show it for every email
-const ONLY_WHEN_EXTERNAL = false;
-// true  = only show the review when there are attachments
-const ONLY_WHEN_ATTACHMENTS = true;
-// ---------------------------------------------------------------
-
-// Outlook limits the pop-up text to 500 characters
-const MAX_LEN = 500;
-
-function getAsyncValue(getter) {
-  return new Promise(function (resolve) {
-    try {
-      getter(function (result) {
-        resolve(result.status === Office.AsyncResultStatus.Succeeded ? result.value : []);
-      });
-    } catch (e) {
-      resolve([]);
-    }
-  });
-}
-
-function domainOf(email) {
-  const at = (email || "").lastIndexOf("@");
-  return at >= 0 ? email.slice(at + 1).toLowerCase() : "";
-}
-
-function truncate(text, max) {
-  return text.length <= max ? text : text.slice(0, max - 12) + "\n…(more)";
-}
-
 async function onMessageSendHandler(originalEvent) {
-  // Make sure Outlook always gets exactly one answer, and never waits forever
+  // Always give Outlook exactly one answer, and never leave it waiting
   let done = false;
   const event = {
     completed: function (options) {
@@ -48,65 +17,51 @@ async function onMessageSendHandler(originalEvent) {
     }
   };
   setTimeout(function () {
-    event.completed({ allowEvent: false, errorMessage: "Send Check timed out reading this email. Please check the recipients and attachments yourself." });
+    event.completed({
+      allowEvent: false,
+      errorMessage: "Send Check timed out. Please check the recipients and attachments yourself, then try again."
+    });
   }, 10000);
 
   try {
-    const item = Office.context.mailbox.item;
-    const myDomain = domainOf(Office.context.mailbox.userProfile.emailAddress);
+    const draft = await scReadDraft();
 
-    const [to, cc, bcc, attachments] = await Promise.all([
-      getAsyncValue(function (cb) { item.to.getAsync(cb); }),
-      getAsyncValue(function (cb) { item.cc.getAsync(cb); }),
-      getAsyncValue(function (cb) { item.bcc.getAsync(cb); }),
-      getAsyncValue(function (cb) { item.getAttachmentsAsync(cb); })
-    ]);
+    if (!scNeedsCheck(draft)) { event.completed({ allowEvent: true }); return; }
 
-    let externalCount = 0;
-    function formatList(label, list) {
-      return list.map(function (r) {
-        const email = (r.emailAddress || "").toLowerCase();
-        const isExternal = myDomain && domainOf(email) !== myDomain;
-        if (isExternal) externalCount++;
-        const name = r.displayName && r.displayName.toLowerCase() !== email ? r.displayName + " " : "";
-        return "- " + label + ": " + name + "(" + email + ")" + (isExternal ? " ⚠️ EXTERNAL" : "");
-      });
+    // Already approved, and nothing has changed since? Let it go.
+    const approval = await scGetApproval();
+    if (approval && approval === draft.signature) {
+      event.completed({ allowEvent: true });
+      return;
     }
 
-    const recipientLines = []
-      .concat(formatList("To", to))
-      .concat(formatList("Cc", cc))
-      .concat(formatList("Bcc", bcc));
+    const message = approval
+      ? "The recipients or attachments changed after you approved. Click Review and approve again, then press Send."
+      : "Review required: tick each recipient and attachment in Send Check, click Approve, then press Send again.";
 
-    // Ignore images embedded in the body (e.g. signature logos)
-    const files = attachments.filter(function (a) { return !a.isInline; });
-    const attachmentLines = files.map(function (a) { return "- 📎 " + a.name; });
+    const options = { allowEvent: false, errorMessage: message };
 
-    if (ONLY_WHEN_EXTERNAL && externalCount === 0) { event.completed({ allowEvent: true }); return; }
-    if (ONLY_WHEN_ATTACHMENTS && files.length === 0) { event.completed({ allowEvent: true }); return; }
-
-    const recipients = recipientLines.join("\n") || "- (none)";
-    const atts = attachmentLines.join("\n") || "- (no attachments)";
-
-    const useMarkdown = Office.context.requirements.isSetSupported("Mailbox", "1.15");
-
-    let message;
-    if (useMarkdown) {
-      // Attachments go first so they never get cut off by the 500-character limit
-      const head = "**Attachments:**\n" + atts + "\n\n**Recipients" +
-        (externalCount ? " (" + externalCount + " external)" : "") + ":**\n";
-      message = head + truncate(recipients, Math.max(60, MAX_LEN - head.length));
-      message = truncate(message, MAX_LEN);
-      event.completed({ allowEvent: false, errorMessage: "Check the recipients and attachments.", errorMessageMarkdown: message });
-    } else {
-      // Older Outlook versions show plain text on one line
-      message = "ATTACHMENTS: " + (files.map(function (a) { return a.name; }).join(" | ") || "none") +
-        "  —  RECIPIENTS: " + ([].concat(to, cc, bcc).map(function (r) { return r.emailAddress; }).join(", ") || "none");
-      event.completed({ allowEvent: false, errorMessage: truncate(message, MAX_LEN) });
+    if (!scHasSessionData()) {
+      // This Outlook can't remember approvals, so fall back to Send Anyway / Don't Send
+      options.errorMessage = "Check before sending — ATTACHMENTS: " +
+        (draft.attachments.map(function (a) { return a.name; }).join(" | ") || "none") +
+        "  —  RECIPIENTS: " + (draft.recipients.map(function (r) { return r.email; }).join(", ") || "none");
+      options.errorMessage = options.errorMessage.slice(0, 500);
+      if (Office.context.requirements.isSetSupported("Mailbox", "1.14")) {
+        options.sendModeOverride = Office.MailboxEnums.SendModeOverride.PromptUser;
+      }
+    } else if (Office.context.requirements.isSetSupported("Mailbox", "1.14")) {
+      // Adds a "Review" button to the pop-up that opens the Send Check panel
+      options.cancelLabel = "Review";
+      options.commandId = "sendCheckReviewButton";
     }
+
+    event.completed(options);
   } catch (e) {
-    // If anything goes wrong, still ask rather than silently sending
-    event.completed({ allowEvent: false, errorMessage: "Send Check couldn't read this email. Please check the recipients and attachments yourself." });
+    event.completed({
+      allowEvent: false,
+      errorMessage: "Send Check couldn't read this email. Please check the recipients and attachments yourself."
+    });
   }
 }
 
