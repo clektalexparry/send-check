@@ -10,7 +10,7 @@
 // false = show it for every email
 const ONLY_WHEN_EXTERNAL = false;
 // true  = only show the review when there are attachments
-const ONLY_WHEN_ATTACHMENTS = false;
+const ONLY_WHEN_ATTACHMENTS = true;
 // ---------------------------------------------------------------
 
 // Outlook limits the pop-up text to 500 characters
