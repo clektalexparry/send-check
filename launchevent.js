@@ -37,7 +37,20 @@ function truncate(text, max) {
   return text.length <= max ? text : text.slice(0, max - 12) + "\n…(more)";
 }
 
-async function onMessageSendHandler(event) {
+async function onMessageSendHandler(originalEvent) {
+  // Make sure Outlook always gets exactly one answer, and never waits forever
+  let done = false;
+  const event = {
+    completed: function (options) {
+      if (done) return;
+      done = true;
+      originalEvent.completed(options);
+    }
+  };
+  setTimeout(function () {
+    event.completed({ allowEvent: false, errorMessage: "Send Check timed out reading this email. Please check the recipients and attachments yourself." });
+  }, 10000);
+
   try {
     const item = Office.context.mailbox.item;
     const myDomain = domainOf(Office.context.mailbox.userProfile.emailAddress);
